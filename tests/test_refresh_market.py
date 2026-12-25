@@ -160,3 +160,45 @@ def test_prices_default_period_is_10d(monkeypatch):
                         lambda conn, tks, **k: captured.update(k) or {"ok": 1, "failed": []})
     R.main(["--prices"])
     assert captured.get("period") == "10d"   # 通常更新は直近のみ
+
+
+def test_map_financials_rows_skips_empty_year():
+    """yfinance は古い年度を全部空で返すことがある。中身ゼロの行（空の「2021 FY」ボタンの元）を作らない。"""
+    nan = float("nan")
+    rows = map_financials_rows("X", {2021: {"Total Revenue": nan, "Net Income": nan}, 2022: {"Net Income": 5e6}})
+    assert [r[1] for r in rows] == [2022]
+
+
+def test_upsert_financials_keeps_existing_value_when_new_is_missing():
+    """2 回目の取得で空になった欄が、前に取れていた値を消さない（SQL を実際に動かして確かめる）。
+
+    この文は SQLite でも同じ意味で動く（ON CONFLICT … DO UPDATE … WHERE・COALESCE）。
+    """
+    import sqlite3
+    from scripts import refresh_market as R
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE financials_annual (ticker TEXT, fiscal_year INT, fiscal_period TEXT, "
+               + ", ".join(f"{c} REAL" for c in R._FIN_COLS)
+               + ", source TEXT, PRIMARY KEY (ticker, fiscal_year, fiscal_period))")
+
+    class Conn:
+        def cursor(self): return self
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def executemany(self, sql, rows):
+            db.executemany(sql.replace("market.", "").replace("%s", "?"), rows)
+
+    def get(tk):
+        return db.execute("SELECT net_sales, net_income FROM financials_annual WHERE ticker=? AND fiscal_year=2022",
+                          (tk,)).fetchone()
+
+    R.upsert_financials(Conn(), map_financials_rows("AVGO", {2022: {"Total Revenue": 33203e6, "Net Income": 11495e6}}))
+    # 新しい決算が出た後の応答: 売上高は空、純利益は訂正後の値
+    R.upsert_financials(Conn(), map_financials_rows(
+        "AVGO", {2022: {"Total Revenue": float("nan"), "Net Income": 11496e6}}))
+    assert get("AVGO") == (33203.0, 11496.0)        # 空は無視・新しい値は入る
+    # EDINET の行は従来どおり守られる
+    db.execute("INSERT INTO financials_annual (ticker, fiscal_year, fiscal_period, net_sales, net_income, source) "
+               "VALUES ('7203.T', 2022, 'FY', 1, 2, 'edinet')")
+    R.upsert_financials(Conn(), map_financials_rows("7203.T", {2022: {"Total Revenue": 9e6}}))
+    assert get("7203.T") == (1.0, 2.0)

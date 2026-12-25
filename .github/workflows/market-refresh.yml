@@ -31,7 +31,9 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install deps
-        run: pip install "psycopg[binary]>=3" "yfinance>=0.2.40"
+        # yfinance は版で返す行が変わる（1.4.1 は "Total Revenue" を返さず、1.9.0 は返す）ので固定する。
+        # 上げる時は tests/fixtures/yf_financials_sample.json を録音し直し、財務のラベルを確かめてから。
+        run: pip install "psycopg[binary]>=3" "yfinance==1.9.0"
       - name: Determine mode
         id: mode
         # schedule 発火時は inputs が無いため、cron 式から mode を決める。

@@ -96,6 +96,8 @@ def map_financials_rows(ticker: str, fin: dict) -> list[tuple]:
                 continue
             f = _finite(v)
             vals[col] = None if f is None else f / _MILLION
+        if all(v is None for v in vals.values()):
+            continue        # 中身の無い年度（古い列の空欄）は行を作らない
         leaked = [(c, x) for c, x in vals.items() if x is not None and abs(x) >= _RAW_LEAK_LIMIT]
         if leaked:
             raise ValueError(f"{ticker} FY{fy}: 百万換算後も桁違い（生単位の漏れ？）: {leaked[:3]}")
@@ -180,7 +182,10 @@ def upsert_financials(conn, rows):
             "gross_profit,operating_income,ordinary_income,income_before_taxes,"
             "net_income,operating_cf,investing_cf,financing_cf,cf_cash_start,"
             "cf_cash_end,source")
-    setexpr = ", ".join(f"{c}=EXCLUDED.{c}" for c in
+    # 取れた値だけで上書きする。yfinance は新しい決算が出ると古い年度の列を空で返し、3表のどれかの取得に
+    # 失敗した時もその列が空になる。空をそのまま入れると前に取れていた値が消える。yfinance の版によっても
+    # 起きる（1.4.1 は "Total Revenue" の行を返さない＝全年度の売上高が空になる。1.9.0 は返す）。
+    setexpr = ", ".join(f"{c}=COALESCE(EXCLUDED.{c}, financials_annual.{c})" for c in
                         cols.split(",")[3:19])  # 財務16列のみ更新（PK/source は除外）
     sql = (f"INSERT INTO market.financials_annual ({cols}) VALUES "
            f"({','.join(['%s']*20)}) "
