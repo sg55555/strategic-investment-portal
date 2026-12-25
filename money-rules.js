@@ -353,6 +353,57 @@
     };
   }
 
+  // 圏外などで送れなかった手元の編集（local）を、その間に別の端末が保存した内容（cloud）へ重ねる（純粋・UI の同期専用）。
+  //  base＝両者の元になった最後に同期した内容。手元だけが変えた欄は手元・相手だけが変えた欄は相手。
+  //  同じ欄を両方が違う値に変えていたら相手の値にし、手元の値を lost に返す（黙って捨てない）。
+  //  行の配列（確保枠・目標・NISA の年・予算の費目）は並び順でなく id / year / name / date で突き合わせる。
+  var _ROW_KEYS = ["id", "year", "name", "date"];
+  function _rowMap(a) {                    // 行の配列 → {鍵: 行}。鍵が無い・重複する配列は null（丸ごと1つの値として扱う）
+    if (!Array.isArray(a)) return null;
+    var out = {}, order = [];
+    for (var i = 0; i < a.length; i++) {
+      var row = a[i], k = null;
+      if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+      for (var j = 0; j < _ROW_KEYS.length && k === null; j++) if (row[_ROW_KEYS[j]] !== undefined) k = "k:" + row[_ROW_KEYS[j]];
+      if (k === null || Object.prototype.hasOwnProperty.call(out, k)) return null;
+      out[k] = row; order.push(k);
+    }
+    return { map: out, order: order };
+  }
+  function mergeStates(baseRaw, localRaw, cloudRaw) {
+    var kept = 0, lost = [];
+    function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+    function plain(o) { return !!o && typeof o === "object" && !Array.isArray(o); }
+    function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined; }
+    function walk(b, l, c, path) {
+      if (eq(l, b) || eq(l, c)) return c;
+      if (eq(c, b)) { kept++; return l; }
+      if (plain(b) && plain(l) && plain(c)) {
+        var out = {}, keys = Object.keys(c).concat(Object.keys(l).filter(function (k) { return !(k in c); }));
+        keys.forEach(function (k) {
+          var v = walk(has(b, k), has(l, k), has(c, k), path ? path + "." + k : k);
+          if (v !== undefined) out[k] = v;
+        });
+        return out;
+      }
+      var rb = _rowMap(b), rl = _rowMap(l), rc = _rowMap(c);
+      if (rb && rl && rc) {
+        var order = rc.order.concat(rl.order.filter(function (k) { return rc.order.indexOf(k) < 0; }));
+        rb.order.forEach(function (k) { if (order.indexOf(k) < 0) order.push(k); });
+        return order.map(function (k) { return walk(has(rb.map, k), has(rl.map, k), has(rc.map, k), path + "[" + k.slice(2) + "]"); })
+          .filter(function (v) { return v !== undefined; });
+      }
+      // 片方が消して片方が直した行は、直した方を残す（消す方が取り返しがつかない）
+      if (c === undefined && l !== undefined) { kept++; return l; }
+      lost.push({ path: path, value: l === undefined ? null : l });
+      return c;
+    }
+    var b = migrate(baseRaw), l = migrate(localRaw), c = migrate(cloudRaw);
+    b.updatedAt = l.updatedAt = c.updatedAt;      // 時刻は中身ではない
+    var merged = migrate(walk(b, l, c, ""));
+    return { state: merged, kept: kept, lost: lost };
+  }
+
   function bufferTarget(s) { return num(s.monthlyExpense) * num(s.bufferMonths); }
   function bufferProgress(s) { var t = bufferTarget(s); return t > 0 ? clamp(num(s.buckets.buffer.amount) / t, 0, 1) : 0; }
   function bufferRemaining(s) { return Math.max(0, bufferTarget(s) - num(s.buckets.buffer.amount)); }
@@ -1812,7 +1863,7 @@
     NEXT_TARGETS: NEXT_TARGETS, FACTS_SCHEMA_VERSION: FACTS_SCHEMA_VERSION,
     DISCLAIMER: DISCLAIMER, DISCLAIMER_VERSION: DISCLAIMER_VERSION, nisaAllocEducation: nisaAllocEducation,
     GLOSSARY: GLOSSARY, onboardingSteps: onboardingSteps,
-    defaultState: defaultState, migrate: migrate, normalizeGoal: normalizeGoal,
+    defaultState: defaultState, migrate: migrate, mergeStates: mergeStates, normalizeGoal: normalizeGoal,
     normalizeReserve: normalizeReserve, reserveMonthly: reserveMonthly,
     bufferTarget: bufferTarget, bufferProgress: bufferProgress, bufferRemaining: bufferRemaining,
     investable: investable, satelliteCap: satelliteCap, satelliteOver: satelliteOver,

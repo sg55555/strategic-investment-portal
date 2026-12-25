@@ -63,7 +63,14 @@
   async function addToCompare(ticker) {
     if (compareSet.size >= 8) { alert("比較は最大8銘柄です"); return; }
     // v2 Slice1: 比較に載せる前に prices をその場ハイドレート
-    if (typeof getStock === "function") { try { await getStock(ticker); } catch (e) { console.error("getStock failed", e); } }
+    if (typeof getStock === "function") {
+      try { await getStock(ticker); }
+      catch (e) {   // 株価が無いまま足すと、線だけが黙って欠けた比較になる
+        console.error("getStock failed", e);
+        alert("株価データを取得できませんでした。時間をおいてもう一度お試しください。");
+        return;
+      }
+    }
     compareSet.add(ticker);
     document.getElementById("compare-search-input").value = "";
     document.getElementById("compare-search-list").style.display = "none";
@@ -162,29 +169,31 @@
   function _doExportCSV() {
     const data = STOCK_DATA[currentTicker];
     if (!data) return;
-    const currency = data.currency || DEFAULT_CURRENCY;
+    const currency = FinanceRules.finCurrency(currentTicker, data.currency || DEFAULT_CURRENCY);
     const unit = FinanceRules.fmtUnit(currency);
     const years = Object.keys(data.financials_trend).sort();
+    // 取れていない欄は空のまま書き出す（0 と書くと「実績ゼロ」と区別できない）。
+    const csvVal = (y, key) => (FinanceRules.hasValue(data.financials_trend[y], key) ? data.financials_trend[y][key] : "");
     const rows = [
       ["指標", "単位", ...years],
       ["企業名", "", ...years.map(() => data.company_name)],
       ["ティッカー", "", ...years.map(() => currentTicker)],
       ["", "", ...years.map(() => "")],
-      ["売上高", unit, ...years.map(y => data.financials_trend[y]?.net_sales || 0)],
-      ["売上総利益", unit, ...years.map(y => data.financials_trend[y]?.gross_profit || 0)],
-      ["営業利益", unit, ...years.map(y => data.financials_trend[y]?.operating_income || 0)],
-      ["税引前当期利益", unit, ...years.map(y => data.financials_trend[y]?.income_before_taxes || 0)],
-      ["当期純利益", unit, ...years.map(y => data.financials_trend[y]?.net_income || 0)],
+      ["売上高", unit, ...years.map(y => csvVal(y, "net_sales"))],
+      ["売上総利益", unit, ...years.map(y => csvVal(y, "gross_profit"))],
+      ["営業利益", unit, ...years.map(y => csvVal(y, "operating_income"))],
+      ["税引前当期利益", unit, ...years.map(y => csvVal(y, "income_before_taxes"))],
+      ["当期純利益", unit, ...years.map(y => csvVal(y, "net_income"))],
       ["", "", ...years.map(() => "")],
-      ["流動資産", unit, ...years.map(y => data.financials_trend[y]?.current_assets || 0)],
-      ["固定資産", unit, ...years.map(y => data.financials_trend[y]?.non_current_assets || 0)],
-      ["流動負債", unit, ...years.map(y => data.financials_trend[y]?.current_liabilities || 0)],
-      ["固定負債", unit, ...years.map(y => data.financials_trend[y]?.non_current_liabilities || 0)],
-      ["純資産", unit, ...years.map(y => data.financials_trend[y]?.net_assets || 0)],
+      ["流動資産", unit, ...years.map(y => csvVal(y, "current_assets"))],
+      ["固定資産", unit, ...years.map(y => csvVal(y, "non_current_assets"))],
+      ["流動負債", unit, ...years.map(y => csvVal(y, "current_liabilities"))],
+      ["固定負債", unit, ...years.map(y => csvVal(y, "non_current_liabilities"))],
+      ["純資産", unit, ...years.map(y => csvVal(y, "net_assets"))],
       ["", "", ...years.map(() => "")],
-      ["営業CF", unit, ...years.map(y => data.financials_trend[y]?.operating_cf || 0)],
-      ["投資CF", unit, ...years.map(y => data.financials_trend[y]?.investing_cf || 0)],
-      ["財務CF", unit, ...years.map(y => data.financials_trend[y]?.financing_cf || 0)],
+      ["営業CF", unit, ...years.map(y => csvVal(y, "operating_cf"))],
+      ["投資CF", unit, ...years.map(y => csvVal(y, "investing_cf"))],
+      ["財務CF", unit, ...years.map(y => csvVal(y, "financing_cf"))],
     ];
     const csv = rows.map(r => r.join(",")).join("\n");
     const bom = "﻿";
@@ -559,7 +568,7 @@
   function renderKpiCompare(data) {
     const grid = document.getElementById("kpi-compare-grid");
     if (!grid) return;
-    const currency = data.currency || DEFAULT_CURRENCY;
+    const currency = FinanceRules.finCurrency(currentTicker, data.currency || DEFAULT_CURRENCY);
     // spec §5.4-3: 全ゼロFY行（ETL未確定）はKPI比較ストリップから除去（D3＝年の存在提示は年ボタンが担う）
     const years = Object.keys(data.financials_trend)
       .filter((y) => FinanceRules.hasFinSubstance(data.financials_trend[y], currency))
@@ -571,10 +580,16 @@
       const prevFin = idx > 0 ? data.financials_trend[years[idx - 1]] : null;
       const isActive = String(yr) === String(selectedYear);
 
-      const opMargin = FinanceRules.opMargin(fin);     // F1: 純関数へ集約
-      const roe = FinanceRules.roe(fin);
+      // 欠けている年は null＝「0.0%」や「▼100%」と断定しない（一覧の表と同じ ratioOrNull の条件）。
+      const opMarginOf = (f) => FinanceRules.ratioOrNull(f, FinanceRules.opMargin, ["operating_income", "net_sales"], ["net_sales"]);
+      const roeOf = (f) => FinanceRules.ratioOrNull(f, FinanceRules.roe, ["net_income", "net_assets"], ["net_assets"]);
+      const opMargin = opMarginOf(fin);
+      const roe = roeOf(fin);
 
       const yoyBadge = DetailRules.yoyBadge;   // 前年比バッジ計算は detail-rules.js へ集約（挙動不変）
+      const pctCell = (v, prev) => v === null
+        ? '<span class="kpi-row-value">--</span>'
+        : `<span class="kpi-row-value kpi-pct" data-val="${v.toFixed(3)}" data-suffix="%">0.0%${yoyBadge(v, prev)}</span>`;
 
       const col = document.createElement("div");
       col.className = "kpi-year-col" + (isActive ? " active-year" : "");
@@ -588,7 +603,7 @@
         </div>
         <div class="kpi-row">
           <span class="kpi-row-label">営業利益率</span>
-          <span class="kpi-row-value kpi-pct" data-val="${opMargin.toFixed(3)}" data-suffix="%">0.0%${yoyBadge(opMargin, prevFin ? FinanceRules.opMargin(prevFin) : null)}</span>
+          ${pctCell(opMargin, prevFin ? opMarginOf(prevFin) : null)}
         </div>
         <hr class="kpi-divider">
         <div class="kpi-row">
@@ -597,7 +612,7 @@
         </div>
         <div class="kpi-row">
           <span class="kpi-row-label">ROE</span>
-          <span class="kpi-row-value kpi-pct" data-val="${roe.toFixed(3)}" data-suffix="%">0.0%${yoyBadge(roe, prevFin ? FinanceRules.roe(prevFin) : null)}</span>
+          ${pctCell(roe, prevFin ? roeOf(prevFin) : null)}
         </div>
       `;
       grid.appendChild(col);
@@ -631,7 +646,8 @@
       trackEvent("view_detail", { ticker, company: STOCK_DATA[ticker]?.company_name });
       currentTicker = ticker;
       // v2 Slice1: 詳細を描く前に prices/全財務をその場ハイドレート（remote時のみ実フェッチ）
-      if (typeof getStock === "function") { try { await getStock(ticker); } catch (e) { console.error("getStock failed", e); } }
+      let fetchFailed = false;
+      if (typeof getStock === "function") { try { await getStock(ticker); } catch (e) { fetchFailed = true; console.error("getStock failed", e); } }
       const data = STOCK_DATA[ticker];
       if (!data) return;
 
@@ -654,6 +670,7 @@
       });
 
       showView("detail");
+      paintFetchError(fetchFailed);
 
       // カードフェードインアニメーション起動
       const stack = document.querySelector(".dashboard-stack");
@@ -676,6 +693,31 @@
       if (rowEl) rowEl.classList.remove("row-busy");
       navBusy = false;
     }
+  }
+
+  // 株価・財務の取得に失敗したことを画面の上に出す（成功すれば消す）。
+  //  出さないと、空のチャートに「価格データ未収録」・一覧用の一部だけの財務、という別の理由に見える画面になる。
+  function paintFetchError(failed) {
+    const view = document.getElementById("detail-view");
+    if (!view) return;
+    let el = document.getElementById("detail-fetch-error");
+    if (!el) {
+      if (!failed) return;
+      el = document.createElement("div");
+      el.id = "detail-fetch-error";
+      el.className = "fin-pending-note";
+      el.setAttribute("role", "alert");
+      el.style.color = "#ffd84d";
+      el.append("⚠ 株価・財務データを取得できませんでした。下の表示は一部だけです。 ");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "time-btn";
+      btn.innerText = "もう一度取得する";
+      btn.onclick = () => navigateToDetail(currentTicker);
+      el.appendChild(btn);
+      view.insertBefore(el, view.querySelector(".time-control-bar"));
+    }
+    el.style.display = failed ? "" : "none";
   }
 
   // 期間バーのボタン列を1度だけ組む（銘柄をまたいで再利用＝冪等）。

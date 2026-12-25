@@ -37,6 +37,20 @@ YF_TO_SCHEMA = {
     "End Cash Position": "cf_cash_end",
 }
 
+# 財務諸表の通貨が株価の通貨と違う銘柄。画面は finance-rules.js の FIN_CURRENCY で単位を読み替える。
+FIN_CURRENCY = {"STLA": "EUR", "SPOT": "EUR"}
+
+
+def warn_fin_currency(ticker, info):
+    """表に無い「決算の通貨だけ違う」銘柄が入ってきたら知らせる（ユーロの額が「億ドル」と出るのを防ぐ）。"""
+    cur, fin = info.get("currency"), info.get("financialCurrency")
+    if cur and fin and fin != cur and FIN_CURRENCY.get(ticker) != fin:
+        print(f"::warning::{ticker}: 財務は {fin} 建て（株価は {cur}）。FIN_CURRENCY に足すまで単位が誤って出る",
+              file=sys.stderr)
+        return True
+    return False
+
+
 # 中断耐性: 成功件数がこの倍数に達するたびに中間 commit（GHA timeout 等での kill でも
 # 完了分は永続化。upsert は冪等なので部分 commit は安全）。
 _COMMIT_EVERY = 25
@@ -341,6 +355,7 @@ def run_prices(conn, tickers, download_fn=None, info_fn=None, period="10d",
                 if left:      # 消しはしない（取得元が古い日付を返さなくなっただけのこともある）
                     print(f"::warning::{tk}: 調整前の値のまま残った行が {left} 件", file=sys.stderr)
             info = info_fn(tk) if info_fn else _live_info(tk)
+            warn_fin_currency(tk, info)
             upsert_ticker_info(conn, tk, map_info_fields(info))
             ok += 1
             if ok % _COMMIT_EVERY == 0:

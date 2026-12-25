@@ -1544,3 +1544,22 @@ test("fcfBarValues: div が不正なら 1 で割る（NaN を返さない）", (
   assert.deepEqual(D.fcfBarValues([5], 0), [5]);
   assert.deepEqual(D.fcfBarValues(null, 10), []);
 });
+
+// ── 欠けている財務値を 0 とみなして断定しない（2026-12-25・本番 AVGO FY2026 は売上高だけが入っている）──
+test("yoyBadge: 今期が欠けていれば前年比を出さない（▼100% にしない）", () => {
+  assert.equal(D.yoyBadge(null, 100), "");
+  assert.equal(D.yoyBadge(undefined, 100), "");
+  assert.match(D.yoyBadge(0, 100), /▼100\.0%/);   // 本当の 0 は従来どおり
+});
+test("cfFlowStatus / cfCompanyType: CF が無い年は判定しない（プラス・本業が順調 と断定しない）", () => {
+  ["operating", "investing", "financing"].forEach((k) => {
+    const s = D.cfFlowStatus(null, k);
+    assert.equal(s.signText, "--");
+    assert.equal(s.cardClass, "");
+    assert.match(s.descText, /データなし/);
+  });
+  assert.match(D.cfCompanyType(null, null, null).label, /判定なし/);
+  assert.match(D.cfCompanyType(100, null, -5).label, /判定なし/);
+  assert.equal(D.cfFlowStatus(0, "operating").signText, "プラス");       // 値がある年は不変
+  assert.equal(D.cfCompanyType(1, -1, -1).cfType, "excellent");
+});

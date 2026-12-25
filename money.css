@@ -240,6 +240,7 @@
 }
 .mcc-sync-btn:hover { background: rgba(79,70,229,0.3); }
 .mcc-sync-btn:disabled { opacity: 0.5; cursor: default; }
+.mcc-sync-note { color: var(--c-emerald-pale); font-size: 13px; line-height: 1.6; flex-basis: 100%; }
 .mcc-sync-err { color: var(--c-danger-soft); font-size: 12px; flex-basis: 100%; }
 
 /* --- v2: 資産目標(goals) --- */

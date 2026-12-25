@@ -81,7 +81,7 @@
   //  ⚠ 2026-08-25: ETL（refresh_market.py）が yfinance の生の円/ドルを百万単位のテーブルへ書き、チャートが
   //     「39918854.0兆円」を事実として描いた。ETL 側にも同じ趣旨の loud-fail を入れたが、復元スクリプトや手動
   //     SQL など別経路で同じ事故が起きても「偽の数字を事実として出さない」ための表示側の最後の砦。
-  var UNIT_SANE_LIMIT = { JPY: 1e9, USD: 1e7 };
+  var UNIT_SANE_LIMIT = { JPY: 1e9, USD: 1e7, EUR: 1e7 };
   function finUnitSuspect(fin, currency) {
     if (!fin) return false;
     var limit = UNIT_SANE_LIMIT[currency] || UNIT_SANE_LIMIT.JPY;
@@ -101,8 +101,16 @@
     return n(fin.net_sales) > 0 || totalAssets(fin) > 0 || n(fin.net_assets) !== 0;
   }
 
+  // 財務諸表の通貨が株価の通貨と違う銘柄（米国に上場していて、決算はユーロ建て）。株価は USD のまま、
+  //  売上・資産などの金額だけを読み替える。yfinance の financialCurrency で確認（2026-12-25）。
+  //  ⚠ 足す時は scripts/refresh_market.py の FIN_CURRENCY と api/me/insight.py にも足す（テストが突き合わせる）。
+  var FIN_CURRENCY = { STLA: "EUR", SPOT: "EUR" };
+  function finCurrency(ticker, currency) {
+    return Object.prototype.hasOwnProperty.call(FIN_CURRENCY, ticker) ? FIN_CURRENCY[ticker] : currency;
+  }
+
   function unitWord(currency) {
-    return currency === "USD" ? "ドル" : "円";
+    return currency === "USD" ? "ドル" : currency === "EUR" ? "ユーロ" : "円";
   }
 
   // 「百万ドル / 百万円」の表示単位。DB値は百万単位なので接頭辞は常に「百万」。
@@ -303,6 +311,8 @@
     finUnitSuspect: finUnitSuspect,
     unitWord: unitWord,
     fmtUnit: fmtUnit,
+    finCurrency: finCurrency,
+    FIN_CURRENCY: FIN_CURRENCY,
     fmtMagnitude: fmtMagnitude,
     fmtAxis: fmtAxis,
     yoy: yoy,

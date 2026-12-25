@@ -1845,6 +1845,7 @@
       // P3: 時価総額を「兆ドル/兆円」表記へ（通貨語は finance-rules の unitWord に合わせる）
       function fmtMarketCap(val, currency) {
         if (!val || val <= 0) return "--";
+        if (val < 5e10) return Math.round(val / 1e8).toLocaleString() + " 億" + FinanceRules.unitWord(currency);   // 「0.0 兆ドル」にしない
         return (val / 1e12).toFixed(1) + " 兆" + FinanceRules.unitWord(currency);
       }
 
@@ -2161,7 +2162,8 @@
           // spec §5.4-6: 実質年のみの昇順末尾3年（全ゼロFY の 0 が偽のゼロ急落波形になるのを排除）
           const trendYears = substYears.slice().sort((a, b) => Number(a) - Number(b)).slice(-3);
           trendYears.forEach((yr) => {
-            trendSales.push(company.financials_trend[yr].net_sales || 0);
+            // 売上高が取れていない年（銀行など）は飛ばす＝0 への急落に見える線を描かない
+            if (FinanceRules.hasValue(company.financials_trend[yr], "net_sales")) trendSales.push(company.financials_trend[yr].net_sales);
           });
 
           const opMargin = FinanceRules.ratioOrNull(fin, FinanceRules.opMargin, ["operating_income","net_sales"], ["net_sales"]);     // F1: 純関数へ集約
@@ -2180,6 +2182,7 @@
             per: company.per || 0,
             pbr: company.pbr || 0,
             sales: fin.net_sales || 0,
+            hasSales: FinanceRules.hasValue(fin, "net_sales"),
             eqRatio: eqRatio,
             curRatio: curRatio,
             trendSales: trendSales,
@@ -2387,8 +2390,10 @@
         const isUSD = item.currency === "USD";
         const currBadge = currencyBadge(item.currency);
         const capString = fmtMarketCap(item.marketCap, item.currency);
-        const salesText = item.hasFinData
-          ? item.sales.toLocaleString() + " " + FinanceRules.fmtUnit(isUSD ? "USD" : "JPY")
+        const salesText = item.hasFinData && !item.hasSales
+          ? "<span style='color:#5a6c78'>--</span>"            // 「0 百万円」と断定しない
+          : item.hasFinData
+          ? item.sales.toLocaleString() + " " + FinanceRules.fmtUnit(FinanceRules.finCurrency(item.ticker, isUSD ? "USD" : "JPY"))
           : "<span style='color:#5a6c78'>-- (ETF)</span>";
 
         const cleanTicker = item.ticker.replace(".", "_");

@@ -95,6 +95,31 @@ window.MCC = (function () {
     return ok;
   }
 
+  // 最後にクラウドと同じになった時点の内容（圏外で直した分を見分けて、相手の編集と重ねるための元）。
+  // 再読み込みを挟んでも見分けられるよう、手元にも置く。
+  var _BASE_KEY = "mcc_state_base";
+  var _syncNote = "";
+  function _setBase(obj) {
+    try { localStorage.setItem(_BASE_KEY, JSON.stringify(obj)); } catch (e) { /* 置けない時は従来どおり新しい方を採る */ }
+  }
+  function _getBase() {
+    try { var b = JSON.parse(localStorage.getItem(_BASE_KEY)); return (b && typeof b === "object") ? b : null; }
+    catch (e) { return null; }
+  }
+  // まとめで相手の値にした欄の呼び名（知らせに出す）。行の中の欄は、まとまりの名前で言う。
+  var _FIELD_NAMES = [["monthlyExpense", "月の生活費"], ["bufferMonths", "バッファの月数"], ["satelliteCapPct", "サテライトの上限"],
+    ["buckets.buffer", "バッファ"], ["buckets.core", "コア"], ["buckets.satellite", "サテライト"], ["anchor", "貯蓄の基準"],
+    ["birthYear", "生年"], ["reserves", "確保枠"], ["goals", "目標"], ["nisa", "NISA の記録"], ["assetHoldings", "資産の内訳"],
+    ["budgets", "予算"], ["lastAppliedCashflowPeriod", "余剰の反映月"]];
+  function _lostText(it) {
+    var name = "ほかの欄";
+    for (var i = 0; i < _FIELD_NAMES.length; i++) if (it.path.indexOf(_FIELD_NAMES[i][0]) === 0) { name = _FIELD_NAMES[i][1]; break; }
+    var v = it.value;
+    return name + "（この端末の値: " + (v === null ? "削除" : typeof v === "number" ? v.toLocaleString("ja-JP")
+      : typeof v === "string" ? (v || "空") : "一式") + "）";
+  }
+  function closeSyncNote() { _syncNote = ""; repaintSyncBar(); }
+
   // ユーザ編集による保存。updatedAt を刻んで last-write-wins の基準にする。
   function save() {
     state.updatedAt = Date.now();
@@ -128,7 +153,8 @@ window.MCC = (function () {
     if (!sync.loggedIn) { _cloudDirty = false; return; }
     if (_cloudBusy) { _cloudPending = true; return; }
     _cloudBusy = true;
-    apiJSON("PUT", "/api/me/state", { state: state }).then(function (res) {
+    var sent = JSON.parse(JSON.stringify(state));
+    apiJSON("PUT", "/api/me/state", { state: sent }).then(function (res) {
       _cloudBusy = false;
       if (res.status === 401) {
         sync.loggedIn = false; _cloudDirty = false;
@@ -138,7 +164,7 @@ window.MCC = (function () {
         _cfFetchErr = "セッションが切れています。再ログインしてください";
         repaintSyncBar(); repaintStaleNotice();
       }
-      else if (res.ok) { _cloudDirty = false; sync.lastSyncOk = true; paintSyncStatus(); }
+      else if (res.ok) { _cloudDirty = false; sync.lastSyncOk = true; _setBase(sent); paintSyncStatus(); }
       else { sync.lastSyncOk = false; paintSyncStatus(); }
       if (_cloudPending) { _cloudPending = false; cloudFlush(); }
     }).catch(function () {
@@ -150,6 +176,9 @@ window.MCC = (function () {
   // ページ離脱時、未送信の編集を keepalive で同期的に送る（debounce 内の取りこぼし防止）。
   function cloudFlushBeacon() {
     if (!sync.loggedIn || !_cloudDirty) return;
+    // 直前の保存に失敗している時は、離れ際に古い内容ごと送らない（その間の別の端末の編集を上書きする）。
+    // 編集は手元に残っていて、次に開いた時に reconcile が相手の内容と重ねて送る。
+    if (sync.lastSyncOk === false && _getBase()) return;
     if (_cloudTimer) { clearTimeout(_cloudTimer); _cloudTimer = null; }
     try {
       fetch("/api/me/state", {
@@ -165,8 +194,9 @@ window.MCC = (function () {
   function flushNow() {
     if (!sync.loggedIn || !_cloudDirty) return Promise.resolve();
     if (_cloudTimer) { clearTimeout(_cloudTimer); _cloudTimer = null; }
-    return apiJSON("PUT", "/api/me/state", { state: state }).then(function (res) {
-      if (res.ok) { _cloudDirty = false; sync.lastSyncOk = true; }
+    var sent = JSON.parse(JSON.stringify(state));
+    return apiJSON("PUT", "/api/me/state", { state: sent }).then(function (res) {
+      if (res.ok) { _cloudDirty = false; sync.lastSyncOk = true; _setBase(sent); }
       return res;
     }).catch(function () { return { ok: false }; });
   }
@@ -360,9 +390,24 @@ window.MCC = (function () {
       var cloud = res.data && res.data.state;
       var localTs = (state && Number(state.updatedAt)) || 0;
       var cloudTs = (cloud && Number(cloud.updatedAt)) || 0;
-      if (cloud && typeof cloud === "object" && cloudTs >= localTs) {
-        state = R.migrate(cloud);   // cloud が新しい（または同等）→ cloud 採用
+      var base = _getBase();
+      if (cloud && typeof cloud === "object" && base && cloudTs !== localTs &&
+          localTs !== Number(base.updatedAt) && cloudTs !== Number(base.updatedAt)) {
+        // 手元に送れていない編集があり、その間に別の端末も保存していた → どちらか一方を捨てずに重ねる
+        var m = R.mergeStates(base, state, cloud);
+        state = m.state;
+        state.updatedAt = Math.max(Date.now(), cloudTs + 1, localTs + 1);
+        if (m.kept || m.lost.length) {
+          _syncNote = "この端末で送れていなかった編集を、別の端末の内容とまとめました。" +
+            (m.lost.length ? "両方で直していた欄は別の端末の値にしています：" + m.lost.map(_lostText).join("、") : "");
+        }
+        _setBase(cloud);
         saveLocal();
+        _cloudDirty = true;
+        cloudFlush();
+      } else if (cloud && typeof cloud === "object" && cloudTs >= localTs) {
+        state = R.migrate(cloud);   // cloud が新しい（または同等）→ cloud 採用
+        saveLocal(); _setBase(state);
         sync.lastSyncOk = true;
       } else {
         // local が新しい or cloud 空 → local を push（初回 seed も兼ねる・export 流用）
@@ -370,6 +415,27 @@ window.MCC = (function () {
         cloudFlush();
       }
     }).catch(function () { sync.lastSyncOk = false; });
+  }
+
+  // 開いたままの画面に戻ってきた時、保存してある最新の内容を取り直す。
+  // 保存は中身を丸ごと置き換える方式なので、古い内容を持ったまま1か所でも直すと、その間に別の端末で
+  // 直した分（目標・確保枠・NISA の履歴など）が全部消える。前に保存に失敗した分もここで送り直される。
+  function pullState() {
+    if (!state || !sync.loggedIn || _cloudTimer || _cloudBusy) return Promise.resolve();
+    var before = state.updatedAt;
+    return reconcile().then(function () {
+      if (!sync.loggedIn) {
+        _cfFetchErr = "セッションが切れています。再ログインしてください";
+        repaintSyncBar(); repaintStaleNotice(); return;
+      }
+      paintSyncStatus();
+      if (state.updatedAt === before) return;                   // 変わっていなければ描き直さない
+      // 値を直している途中の欄（data-mcc-focus の欄・確保枠の編集の欄＝id が無い）は、離れた時に描く
+      var ae = document.activeElement, root = document.getElementById("mcc-root");
+      if (ae && root && root.contains(ae) && /^(INPUT|SELECT)$/.test(ae.tagName) &&
+          (ae.getAttribute("data-mcc-focus") || !ae.id)) { _renderDirty = true; return; }
+      renderRestoring(null);
+    });
   }
 
   function doLogin() {
@@ -398,6 +464,7 @@ window.MCC = (function () {
     advice = null; adviceErr = ""; adviceBusy = false;  // 個人化助言ブロックを残さない（fe-1）
     _cashflowRows = [];  // 認証データ＝ログアウトで破棄（次のログインで再取得）
     _investmentRows = [];
+    _syncNote = "";
     _cfFetchedAt = 0; _cfFetchErr = "";  // B1: 上記と同じ認証データの付随メタ＝共有端末での前ユーザー残留を防ぐ
     apiJSON("POST", "/api/auth/logout").catch(function () {});
     sync.loggedIn = false; sync.lastError = ""; render();  // ローカル state はそのまま残す
@@ -547,7 +614,7 @@ window.MCC = (function () {
         if (ok) { Promise.all([reconcile(), loadCashflow(), loadInvestment()]).then(function () { render(); }); }
         else { render(); }
       });
-    }
+    } else { pullState(); }   // 2回目以降に開いた時も、別の端末での編集を先に取り込む
     // B#3 Stage4b: NISA capability probe（成功のみキャッシュ＝再 probe で mid-session login を拾う）。
     probeNisaCap().then(function (cap) { if (cap.ok) render(); });
   }
@@ -611,7 +678,27 @@ window.MCC = (function () {
   function renderRestoring(key) {
     _renderDirty = false;
     _pendingFocusKey = key;
+    var drafts = _captureDrafts();
     render();
+    _restoreDrafts(drafts);
+  }
+
+  // 「足す」欄（確保枠・目標・貯蓄の基準など＝id はあるが data-mcc-focus は無い）の打ちかけを、描き直しの前後で持ち越す。
+  // 足した後に欄を空にする経路（addReserve 等）は render() を直接呼ぶので、ここは通らない。
+  function _captureDrafts() {
+    var root = document.getElementById("mcc-root");
+    if (!root) return [];
+    return Array.prototype.slice.call(root.querySelectorAll("input[id]:not([data-mcc-focus]), select[id]:not([data-mcc-focus])"))
+      .filter(function (el) { return el.type !== "file" && (el === document.activeElement || el.tagName === "SELECT" || el.value !== el.defaultValue); })
+      .map(function (el) { return { id: el.id, value: el.value, focus: el === document.activeElement }; });
+  }
+  function _restoreDrafts(drafts) {
+    drafts.forEach(function (d) {
+      var el = document.getElementById(d.id);
+      if (!el) return;
+      if (el.tagName !== "SELECT" || Array.prototype.some.call(el.options, function (o) { return o.value === d.value; })) el.value = d.value;
+      if (d.focus) el.focus({ preventScroll: true });
+    });
   }
 
   // 実支出の平均を指定フィールドへワンタップ採用する共通ゲート（連携済みのみ・手動確定＝規律フレーム維持）。
@@ -671,6 +758,8 @@ window.MCC = (function () {
       return '<div class="mcc-sync mcc-sync-on" id="mcc-sec-sync">' +
         '<span class="mcc-sync-status" id="mcc-sync-status">' + syncStatusText() + '</span>' +
         '<button class="mcc-sync-btn" onclick="MCC.logout()">ログアウト</button>' +
+        (_syncNote ? '<span class="mcc-sync-note" id="mcc-sync-note" role="status">' + esc(_syncNote) +
+          ' <button type="button" class="mcc-sync-btn" onclick="MCC.closeSyncNote()">閉じる</button></span>' : '') +
       '</div>';
     }
     var err = sync.lastError ? '<span class="mcc-sync-err">' + esc(sync.lastError) + '</span>' : '';
@@ -2746,8 +2835,13 @@ window.MCC = (function () {
   function importJSON(file) {
     var reader = new FileReader();
     reader.onload = function () {
-      try { state = R.migrate(JSON.parse(reader.result)); save(); render(); }
-      catch (e) { alert("読み込みに失敗しました（JSONが不正です）"); }
+      try {
+        var raw = JSON.parse(reader.result);
+        // 司令室が書き出したファイルには必ず buckets がある。無い物を通すと既定値（全部 0）で上書きして同期してしまう。
+        if (!raw || typeof raw !== "object" || !raw.buckets || typeof raw.buckets !== "object") throw new Error("not mcc_state");
+        state = R.migrate(raw); save(); render();
+      }
+      catch (e) { alert("読み込みに失敗しました（司令室の書き出しファイルではありません）"); }
     };
     reader.onerror = function () { alert("ファイルの読み込みに失敗しました"); };
     reader.readAsText(file);
@@ -2789,6 +2883,8 @@ window.MCC = (function () {
   // 離脱時に未送信の編集を keepalive でフラッシュ（debounce 内クローズでの消失を防ぐ）。
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") { cloudFlushBeacon(); return; }
+    var mv = document.getElementById("money-view");
+    if (mv && mv.classList.contains("active")) pullState();   // 時間によらず毎回（PC で直してすぐスマホ、がある）
     // B3: visible 復帰時、司令室表示中＋ログイン中＋前回取得から10分超なら再確認→再取得
     // （開きっぱなしタブの古データ対策。_refreshing で多重発火は refreshData 側が守る）。
     if (document.getElementById("money-view") && document.getElementById("money-view").classList.contains("active")
@@ -2800,6 +2896,7 @@ window.MCC = (function () {
 
   return {
     init: init, show: show, backToPortal: backToPortal, setField: setField,
+    closeSyncNote: closeSyncNote,
     load: load, save: save, render: render, exportJSON: exportJSON, importJSON: importJSON,
     doLogin: doLogin, logout: logout, addGoal: addGoal, removeGoal: removeGoal,
     requestAdvice: requestAdvice, requestNisaAdvice: requestNisaAdvice, applySurplus: applySurplus,

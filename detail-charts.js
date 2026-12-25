@@ -934,7 +934,7 @@
         // 負の純資産の場合はチャート用に0を使用（自社株買い等による）
         const displayNetAssets = hasNegativeEquity ? 0 : fin.net_assets;
         // spec §7.1 D10: BS は stacked＝軸上限はスタック和。両スタック和の max で選層（JPY 単位層変化ゼロ）
-        const currency = STOCK_DATA[currentTicker]?.currency;
+        const currency = FinanceRules.finCurrency(currentTicker, STOCK_DATA[currentTicker]?.currency);
         const bsAxisMax = Math.max(
           totalAssets,
           FinanceRules.n(fin.current_liabilities) + FinanceRules.n(fin.non_current_liabilities) + displayNetAssets
@@ -978,7 +978,9 @@
             staggerByKey[s.di + ":" + s.bi] = { deg: deg, factor: 1 / Math.cos(dev * Math.PI / 180) };
           });
         });
-        const equityRatio = FinanceRules.equityRatio(fin);   // F1: 純関数へ集約
+        // 総資産が無い銘柄（銀行・保険など）は比率を出せない＝「0.0%」ではなく N/A（下の流動比率と同じ扱い）。
+        const equityRatio = FinanceRules.ratioOrNull(fin, FinanceRules.equityRatio,
+          ["net_assets", "current_assets", "non_current_assets"], ["current_assets", "non_current_assets"]);
         // spec §7.4 D17: 銀行/保険/証券は流動/固定区分がなく分母0＝ratio の 0 返しが「0.0%」偽値になる。
         //  本体（finance-rules.js:36-39/:19-22）は既存挙動固定のまま、消費者側で ratioOrNull を選ぶ既存パターン
         //  （ポータル index.html:1980・cross-section-rules.js:90-91）に揃える＝3例目・同引数。
@@ -994,6 +996,12 @@
           eqEl.innerText = "マイナス";
           eqEl.style.color = "#ff5c7a";
           document.getElementById("desc-equity-ratio").innerText = "▶ 純資産マイナス（積極的な自社株買い等による）";
+        } else if (equityRatio === null) {
+          const eqEl = document.getElementById("equity-ratio");
+          bumpAnimSeq(eqEl);
+          eqEl.innerText = "N/A";
+          eqEl.style.color = "#cfe0f5";
+          document.getElementById("desc-equity-ratio").innerText = "▶ 総資産または純資産のデータがないため計算できません";
         } else {
           document.getElementById("equity-ratio").style.color = "#ffd60a";
           animateNumber(document.getElementById("equity-ratio"), equityRatio, "%", 1, 900);
@@ -1006,7 +1014,9 @@
           // detail.js:753（currentRatioDesc）が毎 render 先に書く→ここが後勝ち。非 null 年/銘柄では上書きしないため
           //  基準文言への復帰は detail.js 側の毎回書込で自動成立（追加の戻し処理は不要）。
           const crDescEl = document.getElementById("desc-current-ratio");
-          if (crDescEl) crDescEl.innerText = "▶ 銀行・金融は流動/固定区分がなく適用外";
+          if (crDescEl) crDescEl.innerText = FinanceRules.hasValue(fin, "net_assets")
+            ? "▶ 銀行・金融は流動/固定区分がなく適用外"
+            : "▶ 貸借対照表のデータがまだありません";   // 売上高だけ先に入った年度（銀行ではない）
         } else {
           animateNumber(crEl, currentRatio, "%", 1, 900);
         }
@@ -1202,16 +1212,23 @@
         // スコア/roe/roa の計算は detail-rules.js（radarScores・持株会社の税引前利益特例を含む）へ集約。
         //  DOM 書込（数値カウントアップ/色）とチャート描画はここに残す（挙動不変）。
         const rs = DetailRules.radarScores(fin, currentTicker);
-        const roe = rs.roe, roa = rs.roa;
+        // 数値の表示は、計算できない時に「0.0%」と断定しない（レーダーの点数 rs.scores は従来のまま）。
+        const roe = FinanceRules.ratioOrNull(fin, FinanceRules.roe, ["net_income", "net_assets"], ["net_assets"]);
+        const roa = FinanceRules.ratioOrNull(fin, FinanceRules.roa,
+          ["net_income", "current_assets", "non_current_assets"], ["current_assets", "non_current_assets"]);
         const [score_roe, score_roa, score_margin, score_equity, score_current] = rs.scores;
 
-        animateNumber(document.getElementById("txt-roe-val"), roe, "%", 1, 900);
-        animateNumber(document.getElementById("txt-roa-val"), roa, "%", 1, 900);
-
-        document.getElementById("txt-roe-val").style.color =
-          roe >= 0 ? "#f570ff" : "#ff1744";
-        document.getElementById("txt-roa-val").style.color =
-          roa >= 0 ? "#62f0ff" : "#ff1744";
+        [["txt-roe-val", roe, "#f570ff"], ["txt-roa-val", roa, "#62f0ff"]].forEach(([id, v, okColor]) => {
+          const el = document.getElementById(id);
+          if (v === null) {
+            bumpAnimSeq(el);          // 前の銘柄のカウントアップに上書きされないように世代を進める
+            el.innerText = "N/A";
+            el.style.color = "#cfe0f5";
+          } else {
+            animateNumber(el, v, "%", 1, 900);
+            el.style.color = v >= 0 ? okColor : "#ff1744";
+          }
+        });
 
         const ctx = document.getElementById("radarChart").getContext("2d");
         if (radarChartInstance) {
@@ -1296,8 +1313,11 @@
           plChartInstance.destroy();
         }
 
-        const opMargin = FinanceRules.opMargin(fin);   // F1（datalabels の営業利益率表示で使用）
-        const netMargin = FinanceRules.netMargin(fin); //     （datalabels の当期純利益率表示で使用）
+        // F1（datalabels の利益率表示で使用）。どちらかの欄が無い年は null＝率の行を出さない。
+        const opMargin = FinanceRules.ratioOrNull(fin, FinanceRules.opMargin, ["operating_income", "net_sales"], ["net_sales"]);
+        const netMargin = FinanceRules.ratioOrNull(fin, FinanceRules.netMargin, ["net_income", "net_sales"], ["net_sales"]);
+        // 常に出す3段は、値が無くても 0 の棒になる＝棒上に「0」と書かず N/A と書く。
+        const PL_CORE_KEY = { "営業利益": "operating_income", "当期純利益": "net_income", "売上高": "net_sales" };
 
         // C4: 欠損項目は捏造せず実データがある時だけ段を出す（hasValue ゲート）。
         //  段の構築（色/hasValue フィルタ）は detail-rules.js（plSteps）へ集約。描画はここに残す（挙動不変）。
@@ -1305,7 +1325,7 @@
         const plLabels = plSteps.map((s) => s.label);
         const plData = plSteps.map((s) => s.val);
         const plColors = plSteps.map((s) => s.color);
-        const currency = STOCK_DATA[currentTicker]?.currency;
+        const currency = FinanceRules.finCurrency(currentTicker, STOCK_DATA[currentTicker]?.currency);
         const plMax = Math.max(0, ...plSteps.map((s) => Math.abs(FinanceRules.n(s.val))));
         const unit = FinanceRules.pickUnit(plMax, currency);
         setUnitBadge("pl-title", unit);
@@ -1323,9 +1343,10 @@
           if (value === 0 && label === "営業利益" && DetailRules.isFinancialPL(fin)) {
             return ["N/A", "(銀行・金融)"];
           }
+          if (PL_CORE_KEY[label] && !FinanceRules.hasValue(fin, PL_CORE_KEY[label])) return ["N/A", "(データなし)"];
           const baseStr = FinanceRules.fmtUnitValue(value, unit);
-          if (label === "営業利益") return [baseStr, `営業利益率: ${opMargin.toFixed(1)}%`, "(基準値4-5%前後)"];
-          if (label === "当期純利益") return [baseStr, `当期純利益率: ${netMargin.toFixed(1)}%`, "(基準値3-4%前後)"];
+          if (label === "営業利益" && opMargin !== null) return [baseStr, `営業利益率: ${opMargin.toFixed(1)}%`, "(基準値4-5%前後)"];
+          if (label === "当期純利益" && netMargin !== null) return [baseStr, `当期純利益率: ${netMargin.toFixed(1)}%`, "(基準値3-4%前後)"];
           return [baseStr];
         };
         // 小工数 PL5: 3 行ラベルが 768〜900px で自分の段から張り出し、隣の段のラベルとも重なる（AAPL/MCD）。
@@ -1457,9 +1478,13 @@
           cfChartInstance.destroy();
         }
 
-        const opCf = FinanceRules.n(fin.operating_cf);
-        const invCf = FinanceRules.n(fin.investing_cf);
-        const finCf = FinanceRules.n(fin.financing_cf);
+        // 欠けている CF は null のまま判定へ渡す（0 にすると「プラス」「本業が順調」と断定してしまう）。
+        const cfRaw = (key) => (FinanceRules.hasValue(fin, key) ? FinanceRules.n(fin[key]) : null);
+        const opCf = cfRaw("operating_cf");
+        const invCf = cfRaw("investing_cf");
+        const finCf = cfRaw("financing_cf");
+        const cfMissing = { "営業活動CF": opCf === null, "投資活動CF": invCf === null, "財務活動CF": finCf === null,
+          "純増減": opCf === null || invCf === null || finCf === null };
 
         // CF カード状態（符号→クラス/文言/色）は detail-rules.js（cfFlowStatus）へ集約。DOM 書込はここで適用。
         const oCard = document.getElementById("card-ope");
@@ -1500,7 +1525,7 @@
         //  detail-rules.js（cfWaterfall）へ集約。描画はここに残す（挙動不変）。
         const { waterfallData, cfLabels, cfSpecs, cfDiffs, cfLastIdx, maxCfScale, flowMode, cashNote } =
           DetailRules.cfWaterfall(fin);
-        const currency = STOCK_DATA[currentTicker]?.currency;
+        const currency = FinanceRules.finCurrency(currentTicker, STOCK_DATA[currentTicker]?.currency);
         const unit = FinanceRules.pickUnit(maxCfScale, currency);   // 累積水準込み＝軸レンジと同義（spec §7.1）
         setUnitBadge("cf-title", unit);
         setCfCashNote(cashNote, unit, currency);   // #14: 畳んだ残高段は注記へ（通常モードは null で消える）
@@ -1509,7 +1534,7 @@
         //  それでも重なる段は落とす（判断は DetailRules.cfLabelPlan＝node テストと同じ実装）。
         //  幅で結果が変わるので chart.width をキーに作り直す。
         const isEdge = (i) => !flowMode && (i === 0 || i === cfLastIdx);
-        const cfValueText = (i) =>
+        const cfValueText = (i) => cfMissing[cfLabels[i]] ? "--" :
           (cfDiffs[i] > 0 && !isEdge(i) ? "+" : "") + FinanceRules.fmtUnitValue(cfDiffs[i], unit);
         //  ⚠ context.chart が無い経路（Chart.js の scriptable option を外から読むと
         //     chart 抜きの context で解決されることがある）でも throw しない。プラグイン
@@ -1687,7 +1712,7 @@
     if (healthTrendInstance) { healthTrendInstance.destroy(); healthTrendInstance = null; }
     const s = DR.healthTrendSeries(data, isUS);
     if (!s.years.length) return;
-    const cur = (data && data.currency) || "JPY";
+    const cur = FinanceRules.finCurrency(currentTicker, (data && data.currency) || "JPY");
     let maxAbs = 0;
     s.cash.concat(s.totalLiab).forEach((v) => { if (v != null) maxAbs = Math.max(maxAbs, Math.abs(v)); });
     const unit = FinanceRules.pickUnit(maxAbs, cur);
@@ -1796,7 +1821,7 @@
     var discEl = document.getElementById("fcf-trend-disclaimer");
     if (discEl) discEl.textContent = disc;
     if (!s.years.length) return;                                // ETF/空
-    var cur = (data && data.currency) || "JPY";
+    var cur = FinanceRules.finCurrency(currentTicker, (data && data.currency) || "JPY");
     var maxAbs = 0;
     s.fcf.forEach(function (v) { if (v != null) maxAbs = Math.max(maxAbs, Math.abs(v)); });
     var unit = FinanceRules.pickUnit(maxAbs, cur);

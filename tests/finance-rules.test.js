@@ -316,3 +316,12 @@ test("fmtTickValue: 軸目盛は目盛間隔から小数桁を動的算出（0.1
   assert.equal(F.fmtTickValue(100000, oku, ticks2), "1,000億円");    // dec0 保持・千区切り
   assert.equal(F.fmtTickValue(100000, null, ticks2), "100000");      // unit 無しは素通し
 });
+
+test("finCurrency: 決算がユーロ建ての米国上場銘柄は、財務の金額だけユーロと出す", () => {
+  assert.equal(F.finCurrency("STLA", "USD"), "EUR");
+  assert.equal(F.finCurrency("AAPL", "USD"), "USD");
+  assert.equal(F.finCurrency("7203.T", "JPY"), "JPY");
+  assert.equal(F.finCurrency("constructor", "USD"), "USD");
+  assert.equal(F.fmtMagnitude(153508, F.finCurrency("STLA", "USD")), "153.5 十億ユーロ");   // 本番の値（旧: 十億ドル）
+  assert.equal(F.pickUnit(153508, "EUR").suffix, "億ユーロ");
+});

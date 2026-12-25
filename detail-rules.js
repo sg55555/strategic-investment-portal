@@ -665,6 +665,7 @@
   // KPI 前年比バッジ HTML（欠損は空）。index.html 3499-3505。
   function yoyBadge(curr, prev) {
     if (!prev || prev === 0) return "";
+    if (curr == null) return "";   // 今期が欠けているのを 0 とみなして「▼100%」を出さない
     const pct = ((curr - prev) / Math.abs(prev)) * 100;
     const cls = pct > 0.5 ? "up" : pct < -0.5 ? "down" : "flat";
     const sign = pct > 0 ? "▲" : pct < 0 ? "▼" : "─";
@@ -698,7 +699,9 @@
 
   // CF カード状態（符号→クラス/文言/色）。index.html 4418-4461。
   //  kind: 'operating' | 'investing' | 'financing'（投資は緑赤の意味が反転）。
+  //  値が無い（null/undefined）年は判定しない＝0 とみなして「プラス【本業が順調】」と断定しない。
   function cfFlowStatus(value, kind) {
+    if (value == null) return { cardClass: "", signText: "--", signColor: "#cfe0f5", descText: "【データなし】" };
     if (kind === "operating") {
       return value >= 0
         ? { cardClass: "green", signText: "プラス", signColor: "#00e676", descText: "【本業が順調】" }
@@ -716,6 +719,7 @@
 
   // 3CF 符号の組合せ→企業タイプ（icon は ICO のキー名・label は文言）。index.html 4463-4475。
   function cfCompanyType(op, inv, fin) {
+    if (op == null || inv == null || fin == null) return { cfType: "pivot", icon: "bars", label: "判定なし（データ不足）" };
     if (op >= 0 && inv < 0 && fin < 0) return { cfType: "excellent", icon: "crown", label: "優良企業タイプ" };
     if (op >= 0 && inv < 0 && fin >= 0) return { cfType: "aggressive", icon: "rocket", label: "積極投資タイプ" };
     if (op < 0 && inv < 0 && fin >= 0) return { cfType: "venture", icon: "flask", label: "ベンチャータイプ" };

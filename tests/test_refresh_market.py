@@ -382,6 +382,19 @@ def test_run_prices_does_not_write_todays_unfinished_bar(monkeypatch):
     assert written == ["2026-07-10"]
 
 
+def test_fin_currency_table_is_the_same_in_three_places(capsys):
+    import re
+    from scripts.refresh_market import FIN_CURRENCY, warn_fin_currency
+    from api.me.insight import FIN_CURRENCY as INSIGHT
+    root = Path(__file__).parent.parent
+    js = re.search(r"var FIN_CURRENCY = \{(.*?)\}", (root / "finance-rules.js").read_text()).group(1)
+    assert dict(re.findall(r'(\w+): "(\w+)"', js)) == FIN_CURRENCY == INSIGHT
+    assert warn_fin_currency("STLA", {"currency": "USD", "financialCurrency": "EUR"}) is False   # 登録済み
+    assert warn_fin_currency("AAPL", {"currency": "USD", "financialCurrency": "USD"}) is False
+    assert warn_fin_currency("ASML", {"currency": "USD", "financialCurrency": "EUR"}) is True     # 未登録＝知らせる
+    assert "::warning::ASML" in capsys.readouterr().err
+
+
 # ── 取得元の値が壊れている時に、保存済みの良い値を壊さない（独立レビューの指摘・2026-12-25）──
 #  1321.T の全期間（max）は、取得元の調整の誤りで 2009-01-05〜2015-07-07 の 1,348 日の終値が負になる。
 def _broken_1321(days):

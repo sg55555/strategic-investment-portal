@@ -22,6 +22,8 @@ from psycopg.types.json import Jsonb
 SCHEMA_VERSION = 1
 PROMPT_VERSION = "insight-sys-v1"
 DISCLAIMER_VERSION = "disc-v1"
+# 財務諸表の通貨が株価の通貨と違う銘柄（finance-rules.js の FIN_CURRENCY と同じ内容）。
+FIN_CURRENCY = {"STLA": "EUR", "SPOT": "EUR"}
 
 def n(v):
     try:
@@ -198,7 +200,8 @@ def build_facts(meta, trend, peer_ctx, universe, neutral_comment):
         "market": meta.get("market"),
         "per": meta.get("per"),
         "pbr": meta.get("pbr"),
-        "unit": "百万" + ("ドル" if meta.get("currency") == "USD" else "円"),
+        "unit": "百万" + ("ユーロ" if FIN_CURRENCY.get(meta.get("ticker")) == "EUR"
+                          else "ドル" if meta.get("currency") == "USD" else "円"),
         "dupont_latest": (ss["latest"] and {"year": ss["latest"]["year"], **ss["latest"]["dupont"]}) or None,
         "dupont_trend": [{"year": s["year"], **s["dupont"]} for s in ss["series"]],
         "fcf_latest": (ss["latest"] and {"year": ss["latest"]["year"], "fcf": ss["latest"]["fcf"],
