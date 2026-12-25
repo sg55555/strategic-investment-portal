@@ -8,6 +8,8 @@ from __future__ import annotations
 import math
 import os
 import sys
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 # yfinance 財務ラベル → schema 列名（欠損はそのまま None）。
 # ⚠ ラベルは tests/fixtures/yf_financials_sample.json（実物の録音）と突き合わせること。
@@ -66,6 +68,47 @@ def map_ohlcv_rows(ticker: str, hist: list[dict]) -> list[tuple]:
     return out
 
 
+# 取引が終わって値が固まる時刻（現地）。日本は 15:30 終了、米国は 16:00 終了に、配信の遅れの余裕を足す。
+_SETTLED_JP = (ZoneInfo("Asia/Tokyo"), time(16, 0))
+_SETTLED_US = (ZoneInfo("America/New_York"), time(16, 30))
+
+
+def drop_unfinished(ticker: str, rows: list[tuple], now: datetime | None = None) -> list[tuple]:
+    """まだ終わっていない日の足を除く（画面は「終値」「前日比」「出来高倍率」として出すため）。
+
+    定期実行は UTC 21:00 の予約でも GitHub の都合で 22〜03 時に始まることが多く、JST 9 時を過ぎると
+    日本株は場中の値を当日の終値として書いていた（2026-12-25 に本番で確認＝7203.T の当日の出来高が
+    通常の約1割・出来高倍率の中央値 0.1）。手動で起こした時の米国株も同じ。
+    """
+    tz, settled = _SETTLED_JP if str(ticker).endswith(".T") else _SETTLED_US
+    local = (now or datetime.now(timezone.utc)).astimezone(tz)
+    last = local.date() if local.time() >= settled else local.date() - timedelta(days=1)
+    return [r for r in rows if r[1] <= last.isoformat()]
+
+
+def drop_broken(ticker: str, rows: list[tuple]) -> list[tuple]:
+    """0 以下の株価を含む応答から、信じてよい行だけを残す（保存済みの良い値を壊さないため）。
+
+    ・終値が 0 以下 … 調整の計算そのものが壊れている。その前後に紛れる「正だが誤った値」も見分けられない
+      ので、最後におかしい日とそれより前は全部捨てる（1321.T の全期間は 2009-01-05〜2015-07-07 の
+      1,348 日が負で、2014 年には本来の約 1/30 の正の値も混じる。2026-12-25 に確認）。
+    ・始値・高値・安値だけが 0 以下 … その日の足だけの欠け（8766.T 2003-08-15 など）なので、その日だけ捨てる。
+    捨てた日は書かない＝保存済みの値が残る。
+    """
+    bad = max((r[1] for r in rows if r[5] <= 0), default=None)
+    if bad is not None:
+        kept = [r for r in rows if r[1] > bad]
+        print(f"::warning::{ticker}: 取得元の終値が 0 以下（〜{bad}）。そこまでの {len(rows) - len(kept)} 日は書かない",
+              file=sys.stderr)
+        rows = kept
+    return [r for r in rows if min(r[2:6]) > 0]
+
+
+def usable_rows(ticker: str, hist: list[dict]) -> list[tuple]:
+    """取得した足 → 書いてよい行。日次・取り直し・--backfill のどれもここを通す。"""
+    return drop_unfinished(ticker, drop_broken(ticker, map_ohlcv_rows(ticker, hist)))
+
+
 def map_info_fields(info: dict) -> dict:
     per = info.get("trailingPE")
     if per is None:
@@ -114,7 +157,9 @@ def fetch_prices(tickers, download_fn=None, period="10d"):
             out = {}
             for tk in tks:
                 try:
-                    sub = df[tk] if len(tks) > 1 else df
+                    # 銘柄が1つでも新しい yfinance は (銘柄, 項目) の2段の列で返す（1段の版もある）。
+                    # 件数で見分けると1銘柄の取得が必ず空になるので、列の段数で見分ける。
+                    sub = df[tk] if getattr(df.columns, "nlevels", 1) > 1 else df
                     hist = []
                     for idx, row in sub.dropna().iterrows():
                         hist.append({"date": idx.strftime("%Y-%m-%d"),
@@ -149,15 +194,152 @@ def upsert_ticker_info(conn, ticker, fields):
             (fields["market_cap"], fields["per"], fields["pbr"], ticker))
 
 
-def run_prices(conn, tickers, download_fn=None, info_fn=None, period="10d"):
+# ── 過去の足の作り直し（株式分割・取り込みの空白）──
+# 日次は直近10日しか読まない。yfinance の値は「今日から見て調整した値」なので、株式分割があると
+# 10日より前の行だけ調整前の値で残り、チャート・52週高値・移動平均に −80〜−99% の段差ができる
+# （2026-12-25 に本番で 1321.T・8766.T・8035.T などを確認）。定期実行が 10 日より長く止まった時は、
+# その間の足が抜けたままになる（同日・11/10〜12/10 が全銘柄で欠けていた）。どちらも日次の中で
+# 見つけて、その銘柄だけ長い期間で取り直す。
+_CHECK_DAYS = 400        # 確かめる範囲（api/market/list.py の 52週集計と同じ 400 暦日）
+_GAP_DAYS = 14           # 足の間がこれより空いたら欠け（日本の最長の連休＝2019年の10連休でも 11 日）
+_RESTATE_TOL = 0.05      # 同じ日の終値がこれより食い違えば「過去が調整し直された」（配当の調整は通常この中）
+_SEAM_RATIO = 1.6        # 隣り合う終値の比がこれを超えたら段差の疑い（本当の急落もあるので取り直して確かめる）
+_HISTORY_CHUNK = 25      # 長い期間は少しずつ取る（全銘柄 × 全期間を一度にメモリへ載せない）
+
+
+def load_recent_closes(conn, days=_CHECK_DAYS):
+    """銘柄 → [(YYYY-MM-DD, 終値), ...] 日付の昇順。直近 days 暦日。"""
+    out: dict[str, list[tuple[str, float]]] = {}
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT ticker, date, close FROM market.ohlcv "
+            "WHERE date >= (SELECT MAX(date) FROM market.ohlcv) - %s::int "
+            "ORDER BY ticker, date", (days,))
+        for tk, d, close in cur.fetchall():
+            c = _finite(close)
+            if c is None:
+                continue
+            out.setdefault(tk, []).append((d.isoformat() if hasattr(d, "isoformat") else str(d), c))
+    return out
+
+
+def _day_gap(a: str, b: str) -> int:
+    return (date.fromisoformat(b) - date.fromisoformat(a)).days
+
+
+def count_leftovers(conn, ticker, rows) -> int:
+    """全期間を書き直した後も、取れた期間に無い日付のまま残っている（＝調整前の値の）行の数。"""
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM market.ohlcv WHERE ticker = %s AND NOT (date = ANY(%s::date[]))",
+                    (ticker, [r[1] for r in rows]))
+        return cur.fetchone()[0]
+
+
+def is_restated(stored, rows) -> bool:
+    """同じ日の終値が _RESTATE_TOL より食い違うか。保存済みの最終日は場中の値のことがあるので見ない。"""
+    if not stored:
+        return False
+    last = stored[-1][0]
+    fetched = {r[1]: r[5] for r in rows}
+    for d, close in stored:
+        new = fetched.get(d)
+        if d == last or not new or not close:
+            continue
+        if abs(close / new - 1) > _RESTATE_TOL:
+            return True
+    return False
+
+
+def history_issue(stored, rows):
+    """保存済みの足と今回取れた足から、過去の取り直しが要るかを決める（純関数）。
+
+    None       … そのまま直近だけ書けばよい（保存が無い新規銘柄も。初回の全履歴は --backfill）
+    "restated" … 重なる日の値が違う＝全期間を取り直す
+    "suspect"  … 保存済みの中に段差がある／"gap" … 足が抜けている＝2年分を取って確かめる
+    """
+    if not stored or not rows:
+        return None
+    if is_restated(stored, rows):
+        return "restated"
+    for (_, a), (_, b) in zip(stored, stored[1:]):
+        if a > 0 and b > 0 and not (1 / _SEAM_RATIO <= b / a <= _SEAM_RATIO):
+            return "suspect"
+    if rows[0][1] > stored[-1][0]:      # 1日も重ならない＝間に抜けがあるかもしれない
+        return "gap"
+    if any(_day_gap(a, b) > _GAP_DAYS for (a, _), (b, _) in zip(stored, stored[1:])):
+        return "gap"
+    return None
+
+
+def fetch_repairs(stored_map, rows_map, history_fn):
+    """取り直しが要る銘柄 → 書くべき行。取れなかった銘柄は unhealed に入れる（黙って済ませない）。
+
+    history_fn(tickers, period) は fetch_prices と同じ形（銘柄 → [{date, open, ...}]）を返す。
+    戻り値 = (repairs, full, unhealed)。full は全期間を取り直した銘柄（repairs の一部）。
+    """
+    issues = {tk: history_issue(stored_map.get(tk, []), rows) for tk, rows in rows_map.items()}
+    repairs: dict[str, list[tuple]] = {}
+    unhealed: list[str] = []
+
+    def _get(tks, period):
+        for i in range(0, len(tks), _HISTORY_CHUNK):
+            chunk = tks[i:i + _HISTORY_CHUNK]
+            try:
+                got = history_fn(chunk, period)
+            except Exception as e:  # noqa: BLE001 - 取り直しの失敗で日次の更新を止めない
+                print(f"[WARN] history {period} {chunk}: {e}", file=sys.stderr)
+                got = {}
+            for tk in chunk:
+                yield tk, usable_rows(tk, got.get(tk) or [])
+
+    full = [tk for tk, why in issues.items() if why == "restated"]
+    for tk, rows in _get([tk for tk, why in issues.items() if why in ("suspect", "gap")], "2y"):
+        stored = stored_map[tk]
+        if not rows:
+            unhealed.append(tk)
+        elif is_restated(stored, rows):
+            full.append(tk)
+        else:
+            have = {d for d, _ in stored}
+            recent = rows_map[tk][0][1]     # ここから先は日次の分が書く
+            if any(r[1] not in have for r in rows if stored[0][0] <= r[1] < recent):
+                repairs[tk] = rows      # 抜けていた日がある。無ければ本当の値動き＝直近だけ書く
+    for tk, rows in _get(full, "max"):
+        # 今回の直近分より短い応答は「全期間」ではない＝古い行が調整前のまま残るので直ったことにしない。
+        if not rows or rows[0][1] > stored_map[tk][0][0]:
+            unhealed.append(tk)
+        else:
+            repairs[tk] = rows
+    return repairs, set(full) & set(repairs), unhealed
+
+
+def run_prices(conn, tickers, download_fn=None, info_fn=None, period="10d",
+               heal=False, history_fn=None):
     hist_map = fetch_prices(tickers, download_fn, period)
+    rows_map = {tk: usable_rows(tk, hist_map.get(tk, [])) for tk in tickers}
+    repairs, full, unhealed = {}, set(), []
+    if heal:
+        repairs, full, unhealed = fetch_repairs(
+            load_recent_closes(conn), rows_map,
+            history_fn or (lambda tks, p: fetch_prices(tks, None, p)))
+        if repairs:
+            print(f"[prices] 過去の足を取り直した銘柄 {len(repairs)}: {sorted(repairs)[:40]}", file=sys.stderr)
+        if unhealed:
+            print(f"::warning::過去の足を直せなかった銘柄 {len(unhealed)}: {sorted(unhealed)[:40]}",
+                  file=sys.stderr)
     ok, failed = 0, []
     for tk in tickers:
         try:
-            rows = map_ohlcv_rows(tk, hist_map.get(tk, []))
+            rows = rows_map[tk]
             if not rows:
                 failed.append(tk); continue
+            # 取り直した行を先に、直近の行を後に書く（同じ日は直近の取得を正とする）。
+            upsert_ohlcv(conn, repairs.get(tk, []))
             upsert_ohlcv(conn, rows)
+            if tk in full:
+                left = count_leftovers(conn, tk, repairs[tk] + rows)
+                if left:      # 消しはしない（取得元が古い日付を返さなくなっただけのこともある）
+                    print(f"::warning::{tk}: 調整前の値のまま残った行が {left} 件", file=sys.stderr)
             info = info_fn(tk) if info_fn else _live_info(tk)
             upsert_ticker_info(conn, tk, map_info_fields(info))
             ok += 1
@@ -166,7 +348,7 @@ def run_prices(conn, tickers, download_fn=None, info_fn=None, period="10d"):
         except Exception as e:  # noqa: BLE001
             print(f"[WARN] prices {tk}: {e}", file=sys.stderr)
             failed.append(tk)
-    return {"ok": ok, "failed": failed}
+    return {"ok": ok, "failed": failed, "repaired": sorted(repairs), "unhealed": sorted(unhealed)}
 
 
 def _live_info(ticker):
@@ -259,7 +441,7 @@ def main(argv=None):
         total_ok = 0
         if do_prices:
             period = "max" if do_backfill else "10d"   # backfill=全履歴 / 通常=直近10日
-            r = run_prices(conn, tickers, period=period)
+            r = run_prices(conn, tickers, period=period, heal=not do_backfill)
             label = "prices backfill" if do_backfill else "prices"
             print(f"[{label}] ok={r['ok']} failed={len(r['failed'])}", file=sys.stderr)
             total_ok += r["ok"]
